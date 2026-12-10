@@ -1,0 +1,57 @@
+# LiteLLM proxy config with the Autessa guardrail on every request and reply.
+# The firewall policy and profile are set on the guardrail service (AUTESSA_POLICY_NAME, AUTESSA_PROFILE),
+# not here: a policy_name or profile in additional_provider_specific_params is ignored, because LiteLLM lets
+# the end client's request override that field. To let a guardrail pick one of several policies, list them
+# in the service's AUTESSA_ALLOWED_POLICIES (see the README).
+# The LiteLLM policy at the end holds every reply, streamed or not, until the guardrail has checked it: keep it.
+# Run the guardrail service first (see the README), then:
+#   export LITELLM_MASTER_KEY="sk-$(openssl rand -hex 32)"   # LiteLLM v1.110+ refuses to start without one
+#   litellm --config config/litellm_config.example.yaml
+model_list:
+  - model_name: claude
+    litellm_params:
+      model: anthropic/claude-opus-5-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+
+guardrails:
+  # Checks what users send, before the model sees it (USER_INPUT, and TOOL_DEFINITIONS for tools).
+  - guardrail_name: autessa-input
+    litellm_params:
+      guardrail: generic_guardrail_api
+      mode: pre_call
+      default_on: true
+      api_base: http://localhost:8080
+      api_key: os.environ/GUARDRAIL_API_KEY   # sent as x-api-key; set it once here
+  # Checks what the model replies, before the user sees it (FINAL_RESPONSE, and TOOL_CALL for tool calls).
+  - guardrail_name: autessa-output
+    litellm_params:
+      guardrail: generic_guardrail_api
+      mode: post_call
+      default_on: true
+      api_base: http://localhost:8080
+      api_key: os.environ/GUARDRAIL_API_KEY
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY   # clients send it as Authorization: Bearer
+
+# A LiteLLM policy (not an Autessa firewall policy) that holds every reply until it is checked. Without
+# it, LiteLLM sends a streamed reply (`stream: true`) to the client as it arrives and checks it only
+# afterwards, so a blocked reply, a blocked tool call or a card number that should be masked reaches the
+# user. With it, LiteLLM keeps a streamed reply until the autessa-output check passes, then sends it (masked,
+# when the firewall masked it); a blocked reply fails the request with the policy's safe reply, exactly as
+# without streaming. Replies that are not streamed are checked the same way as before.
+policies:
+  autessa-output-before-release:
+    description: Check every reply with Autessa before any of it reaches the client.
+    guardrails:
+      add: [autessa-output]
+    pipeline:
+      mode: post_call
+      steps:
+        - guardrail: autessa-output
+          on_pass: allow
+          on_fail: block
+
+policy_attachments:
+  - policy: autessa-output-before-release
+    scope: "*"
