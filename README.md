@@ -5,7 +5,7 @@ or leak data. For teams running LiteLLM, this puts the Autessa AI Application Fi
 as a guardrail. It is a small service that speaks LiteLLM's Generic Guardrail API and checks each request and reply
 with Autessa: prompt injection, data leaks, risky tool calls and poisoned tool definitions.
 
-> Private preview. Not yet released.
+> Early release (0.x): APIs may change before 1.0. Not on PyPI yet: install from GitHub as shown below.
 
 Tested with LiteLLM v1.110.2. Maintained by Autessa.
 
@@ -40,8 +40,8 @@ Tested with LiteLLM v1.110.2. Maintained by Autessa.
    Today, install from GitHub, Autessa packages first. The repos are private for now, so you need read access to them. Sign in first: `gh auth login`, then `gh auth setup-git`.
 
    ```bash
-   pip install "autessa-core @ git+https://github.com/Autessa-Inc/autessa-python@fb6330ddea51fd46ed372a4de748519784acd7a2#subdirectory=packages/autessa-core"
-   pip install "autessa-firewall @ git+https://github.com/Autessa-Inc/autessa-python@fb6330ddea51fd46ed372a4de748519784acd7a2#subdirectory=packages/autessa-firewall"
+   pip install "autessa-core @ git+https://github.com/Autessa-Inc/autessa-python@ee1d934b1b671804c17448053ea91095f0481833#subdirectory=packages/autessa-core"
+   pip install "autessa-firewall @ git+https://github.com/Autessa-Inc/autessa-python@ee1d934b1b671804c17448053ea91095f0481833#subdirectory=packages/autessa-firewall"
    pip install "autessa-litellm-guardrail @ git+https://github.com/Autessa-Inc/autessa-litellm-guardrail"
    ```
 
@@ -259,20 +259,20 @@ docker build -t autessa-litellm-guardrail .
 docker run -p 8080:8080 -e AUTESSA_API_KEY -e GUARDRAIL_API_KEY autessa-litellm-guardrail
 ```
 
-During the private preview, put the Autessa wheels in `wheels/` before you build; the image uses them first:
+Until the Autessa packages are on PyPI, put the Autessa wheels in `wheels/` before you build; the image uses them first:
 
 ```bash
 pip wheel --no-deps -w wheels \
-  "autessa-core @ git+https://github.com/Autessa-Inc/autessa-python@fb6330ddea51fd46ed372a4de748519784acd7a2#subdirectory=packages/autessa-core" \
-  "autessa-firewall @ git+https://github.com/Autessa-Inc/autessa-python@fb6330ddea51fd46ed372a4de748519784acd7a2#subdirectory=packages/autessa-firewall"
+  "autessa-core @ git+https://github.com/Autessa-Inc/autessa-python@ee1d934b1b671804c17448053ea91095f0481833#subdirectory=packages/autessa-core" \
+  "autessa-firewall @ git+https://github.com/Autessa-Inc/autessa-python@ee1d934b1b671804c17448053ea91095f0481833#subdirectory=packages/autessa-firewall"
 ```
 
 On Windows (PowerShell):
 
 ```powershell
 pip wheel --no-deps -w wheels `
-  "autessa-core @ git+https://github.com/Autessa-Inc/autessa-python@fb6330ddea51fd46ed372a4de748519784acd7a2#subdirectory=packages/autessa-core" `
-  "autessa-firewall @ git+https://github.com/Autessa-Inc/autessa-python@fb6330ddea51fd46ed372a4de748519784acd7a2#subdirectory=packages/autessa-firewall"
+  "autessa-core @ git+https://github.com/Autessa-Inc/autessa-python@ee1d934b1b671804c17448053ea91095f0481833#subdirectory=packages/autessa-core" `
+  "autessa-firewall @ git+https://github.com/Autessa-Inc/autessa-python@ee1d934b1b671804c17448053ea91095f0481833#subdirectory=packages/autessa-firewall"
 ```
 
 The image runs as a non-root user and has a health check on `GET /health`.

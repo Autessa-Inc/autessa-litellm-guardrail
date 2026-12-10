@@ -12,7 +12,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 # Wheels placed in ./wheels are used first (for example the Autessa packages
-# during the private preview); everything else comes from PyPI.
+# until the Autessa packages are on PyPI); everything else comes from PyPI.
 COPY wheels/ /tmp/wheels/
 COPY pyproject.toml README.md LICENSE ./
 COPY autessa_litellm_guardrail/ ./autessa_litellm_guardrail/
