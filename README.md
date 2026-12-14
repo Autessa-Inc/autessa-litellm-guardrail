@@ -1,11 +1,11 @@
 # autessa-litellm-guardrail
 
+The official Autessa guardrail for the LiteLLM proxy: enterprise-grade AI firewall checks on every model call in production, connected to the Autessa platform with an Autessa API key.
+
 Every model call through your [LiteLLM](https://docs.litellm.ai) proxy can carry a prompt injection
 or leak data. For teams running LiteLLM, this puts the Autessa AI Application Firewall in front of it
 as a guardrail. It is a small service that speaks LiteLLM's Generic Guardrail API and checks each request and reply
 with Autessa: prompt injection, data leaks, risky tool calls and poisoned tool definitions.
-
-> Early release (0.x): APIs may change before 1.0.
 
 Tested with LiteLLM v1.110.2. Maintained by Autessa.
 
@@ -16,7 +16,7 @@ Tested with LiteLLM v1.110.2. Maintained by Autessa.
 | Point | Checked | When |
 |---|---|---|
 | `USER_INPUT` | Yes | `pre_call`: every user message in the request, one check each; with a `litellm_trace_id`, an earlier message that passed is checked once per conversation (only the newest with `AUTESSA_INPUT_SCOPE=last_user`; every text as one with `all`) |
-| `TOOL_DEFINITIONS` (preview) | Yes | `pre_call` when the request has `tools`; once per safe tool set per conversation |
+| `TOOL_DEFINITIONS` | Yes | `pre_call` when the request has `tools`; once per safe tool set per conversation |
 | `TOOL_CALL` | Yes | `post_call`: each tool call the model made |
 | `FINAL_RESPONSE` | Yes | `post_call`: the reply text |
 | `TOOL_RESULT` | Yes | `pre_call`: each tool result (`role: tool` message) before the model sees it; once per result that passed per conversation (off with `AUTESSA_CHECK_TOOL_RESULTS=false`) |
@@ -115,7 +115,7 @@ Tested with LiteLLM v1.110.2. Maintained by Autessa.
 |---|---|---|
 | `pre_call` (`input_type: request`) | USER_INPUT on every user message in the request (one check each; see `AUTESSA_INPUT_SCOPE`). An earlier message that passed is checked once per conversation; the newest is always checked. | Stops: `BLOCKED`. |
 | `pre_call` with tool results (`role: tool` messages) | TOOL_RESULT on each tool result, once per result per conversation. | Stops: `BLOCKED`, so the model never sees the result. |
-| `pre_call` with `tools` | TOOL_DEFINITIONS (**preview**), once per safe tool set per conversation. | Unsafe tools are taken out (`GUARDRAIL_INTERVENED` with the other `tools`); if every tool is unsafe: `BLOCKED`. |
+| `pre_call` with `tools` | TOOL_DEFINITIONS, once per safe tool set per conversation. | Unsafe tools are taken out (`GUARDRAIL_INTERVENED` with the other `tools`); if every tool is unsafe: `BLOCKED`. |
 | `post_call` (`input_type: response`) | FINAL_RESPONSE on the reply. | Stops: `BLOCKED`. |
 | `post_call` with `tool_calls` | TOOL_CALL on each call the model made. | Stops: `BLOCKED`. Duress: `BLOCKED` with `That isn't available right now.` |
 
@@ -232,7 +232,7 @@ you send.
 | `GUARDRAIL_ALLOW_UNAUTHENTICATED` | `false` | `true` lets the service start without `GUARDRAIL_API_KEY` and accept every request. Only for a service that nothing but LiteLLM can reach. |
 | `AUTESSA_POLICY_NAME` | company default | A named firewall policy. Requests can't change it (see `AUTESSA_ALLOWED_POLICIES`). |
 | `AUTESSA_ALLOWED_POLICIES` | (none) | Comma-separated policy names a request may pick with `policy_name` in `additional_provider_specific_params`. Others are ignored and logged. |
-| `AUTESSA_PROFILE` | policy setting | **Preview.** `fast`, `balanced` or `thorough`. Requests can't change it. Any other value stops the service at start. |
+| `AUTESSA_PROFILE` | policy setting | `fast`, `balanced` or `thorough`. Requests can't change it. Any other value stops the service at start. |
 | `AUTESSA_INPUT_SCOPE` | `user` | `user` checks every user message in the request, one check each (with a `litellm_trace_id`, a message that passed is checked once per conversation). `last_user` checks only the newest, which is cheaper but safe only when your app builds the history and keeps stopped messages out of it (the caller of LiteLLM can otherwise put a blocked message earlier in the list). `all` checks every text LiteLLM sends, as one. |
 | `AUTESSA_CHECK_TOOLS` | `true` | Check tool definitions. |
 | `AUTESSA_CHECK_TOOL_CALLS` | `true` | Check the model's tool calls. |
