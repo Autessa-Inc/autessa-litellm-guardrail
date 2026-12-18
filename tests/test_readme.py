@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from autessa_litellm_guardrail import GUARDRAIL_PATH, Settings, create_app
 from test_guardrail import FakeFirewall
-from test_t0_baseline import _post_call, _pre_call
+from test_decision_table import _post_call, _pre_call
 
 PHASES = {"USER_INPUT", "TOOL_DEFINITIONS", "TOOL_CALL", "FINAL_RESPONSE", "TOOL_RESULT", "VOICE"}
 

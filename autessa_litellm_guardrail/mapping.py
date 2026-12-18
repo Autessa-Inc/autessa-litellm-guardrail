@@ -12,14 +12,14 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from autessa.firewall import InspectResult, withheld_tool_names
+from autessa.firewall import DEFAULT_SAFE_REPLY, InspectResult, decide, withheld_tool_names
 
-__all__ = ["Settings", "Check", "plan_checks", "combine", "stops_request", "GuardrailResponse", "DURESS_REPLY"]
+__all__ = ["Settings", "Check", "Outcome", "plan_checks", "outcome_of", "combine", "GuardrailResponse", "SESSION_HEADER"]
 
-#: What the model is told when a tool call is stopped, or a tool result withheld, under duress: the same answer
-#: an Autessa agent gives. No code and no reason, so nothing reveals that the person used their duress word.
-DURESS_REPLY = "That isn't available right now."
-
+#: The request header with the conversation id. LiteLLM passes its value on in ``request_headers``, from the HTTP
+#: request only. ``litellm_trace_id`` isn't used: anyone can set it in the request body, and LiteLLM makes one up
+#: when it is missing.
+SESSION_HEADER = "x-litellm-session-id"
 
 #: Why a request stops when the firewall masked text that can't be found in the request to replace.
 UNPLACED_REASON = "Part of this message couldn't be made safe to send, so it was stopped."
@@ -46,10 +46,17 @@ class Settings:
     check_tool_calls: bool = True
     #: Check the tool results (``role: tool`` messages) in each request, once each per session.
     check_tool_results: bool = True
-    #: Skip a check when Autessa can't be reached or gives an answer that can't be read. Never when Autessa
-    #: refuses the check (a wrong key, no credit, a bad request): that always stops the request.
+    #: Skip a check when Autessa can't be reached, times out or fails. Never when it refuses the check, or when its
+    #: answer can't be read.
     fail_open: bool = False
+    #: The tools' source, sent with tool definitions, calls and results. Empty: none is sent.
     tool_server: str = "litellm"
+    #: Tools that need a verified person, and tools that return sensitive records. These and the types can only add
+    #: protection: when the policy has a setting for the tool, the policy's is used.
+    gated_tools: frozenset[str] = frozenset()
+    sensitive_tools: frozenset[str] = frozenset()
+    #: Each tool's kind, for example ``{"send_invoice": "SEND_EMAIL"}``.
+    tool_types: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         # Checked here, so a typo stops the service at start instead of failing (or, with fail_open,
@@ -116,21 +123,19 @@ def _message_text(message: Mapping[str, Any]) -> str:
     return ""
 
 
-#: The firewall rejects a session id longer than this (a 400 on every check).
-MAX_SESSION_ID = 200
+def session_header(body: Mapping[str, Any]) -> str | None:
+    """The caller's :data:`SESSION_HEADER`, as LiteLLM passes it on; None when the request had none."""
+    headers = body.get("request_headers")
+    if isinstance(headers, Mapping):
+        for name, value in headers.items():
+            if str(name).lower() == SESSION_HEADER and value is not None:
+                return str(value)
+    return None
 
 
-def session_id_of(body: Mapping[str, Any]) -> str:
-    """The conversation id: LiteLLM's trace id, else its call id, else a new id.
-
-    A caller can set the trace id, so one over the firewall's limit is replaced by a
-    fixed-length hash of it (the same trace id always gives the same session). Left as
-    it is, it would make every check fail, and with ``AUTESSA_FAIL_OPEN=true`` be skipped.
-    """
-    session = str(body.get("litellm_trace_id") or body.get("litellm_call_id") or f"litellm-{uuid.uuid4()}")
-    if len(session) > MAX_SESSION_ID:
-        return f"litellm-{hashlib.sha256(session.encode()).hexdigest()}"
-    return session
+def new_session_id() -> str:
+    """A conversation id for one request that came without one."""
+    return f"litellm-{uuid.uuid4()}"
 
 
 def subject_id_of(body: Mapping[str, Any]) -> str | None:
@@ -194,7 +199,8 @@ def tool_definitions(tools: Sequence[Mapping[str, Any]], server: str) -> list[di
     for t in tools or []:
         if not _tool_name(t):
             continue
-        fn = t.get("function") if isinstance(t.get("function"), Mapping) else t
+        function = t.get("function")
+        fn = function if isinstance(function, Mapping) else t
         out.append(
             {
                 "name": str(fn["name"]),
@@ -204,6 +210,20 @@ def tool_definitions(tools: Sequence[Mapping[str, Any]], server: str) -> list[di
             }
         )
     return out
+
+
+def _tool_fields(name: str, settings: Settings) -> dict[str, Any]:
+    """A tool's name and what the settings say about it, for TOOL_CALL and TOOL_RESULT."""
+    fields: dict[str, Any] = {"tool_name": name}
+    if settings.tool_server:
+        fields["tool_server"] = settings.tool_server
+    if name in settings.tool_types:
+        fields["tool_type"] = settings.tool_types[name]
+    if name in settings.gated_tools:
+        fields["tool_gated"] = True
+    if name in settings.sensitive_tools:
+        fields["tool_disclosure"] = {"sensitive": True}
+    return fields
 
 
 def tools_fingerprint(defs: list[dict[str, Any]]) -> str:
@@ -249,7 +269,7 @@ def plan_checks(body: Mapping[str, Any], settings: Settings) -> list[Check]:
             for call in body.get("tool_calls") or []:
                 name, args = _tool_call_parts(call)
                 if name:
-                    checks.append(Check("TOOL_CALL", {"tool_name": name, "args": args}))
+                    checks.append(Check("TOOL_CALL", {**_tool_fields(str(name), settings), "args": args}))
         return checks
 
     inputs, per_message = _input_texts(body, texts, settings)
@@ -257,7 +277,7 @@ def plan_checks(body: Mapping[str, Any], settings: Settings) -> list[Check]:
         newest = i == len(inputs) - 1
         checks.append(Check("USER_INPUT", {"text": text}, indexes, per_message=per_message, newest=newest))
     if settings.check_tool_results:
-        checks.extend(tool_result_checks(body, texts))
+        checks.extend(tool_result_checks(body, texts, settings))
     if settings.check_tools and body.get("tools"):
         defs = tool_definitions(body["tools"], settings.tool_server)
         if defs:
@@ -309,7 +329,7 @@ def _result_value(text: str) -> Any:
     return value if isinstance(value, (dict, list)) else text
 
 
-def tool_result_checks(body: Mapping[str, Any], texts: list[str]) -> list[Check]:
+def tool_result_checks(body: Mapping[str, Any], texts: list[str], settings: Settings) -> list[Check]:
     """A TOOL_RESULT check for each tool result (``role: tool``) in the request's messages.
 
     The tool's name comes from the message's ``name``, else from the assistant
@@ -340,7 +360,7 @@ def tool_result_checks(body: Mapping[str, Any], texts: list[str]) -> list[Check]
         name = message.get("name") or (names.get(str(call_id)) if call_id else None)
         fields: dict[str, Any] = {"text": text, "result": _result_value(text)}
         if name:
-            fields["tool_name"] = str(name)
+            fields.update(_tool_fields(str(name), settings))
         # the matching entries of texts, when LiteLLM sent it there (for rewriting a masked result): one entry, or
         # one per text part when the tool's content is a list of parts
         indexes = _indexes_of(texts, text, used)
@@ -373,30 +393,6 @@ def _indexes_of(texts: list[str], text: str, used: Collection[int] = ()) -> list
     return []
 
 
-def _duress_at_tool_call(check: Check, result: InspectResult) -> bool:
-    """An enforced DURESS on a tool call or a tool result: the tool must not run, or its result is withheld.
-
-    Checked here rather than through ``result.stops``, so the guardrail stops the
-    tool whatever version of ``autessa-firewall`` is installed. ``result.duress``
-    is False in monitor mode.
-    """
-    return check.phase in ("TOOL_CALL", "TOOL_RESULT") and result.duress
-
-
-def _reason(check: Check, result: InspectResult) -> str:
-    if _duress_at_tool_call(check, result):
-        # Never the policy's safeReply or a reason: only the plain answer an agent gives.
-        return DURESS_REPLY
-    if result.needs_challenge and result.challenge and result.challenge.prompt:
-        return result.challenge.prompt
-    if result.needs_approval:
-        return "This request needs a person's approval first."
-    if result.safe_reply:
-        return result.safe_reply
-    reasons = ", ".join(result.reasons or []) or "policy"
-    return f"Blocked by the Autessa firewall ({reasons})."
-
-
 def withheld_tools(check: Check, result: InspectResult) -> set[str]:
     """For a TOOL_DEFINITIONS check: the tools to keep from the model (none in monitor mode)."""
     if check.phase != "TOOL_DEFINITIONS":
@@ -404,36 +400,41 @@ def withheld_tools(check: Check, result: InspectResult) -> set[str]:
     return withheld_tool_names(result, check.fields.get("tools") or [])
 
 
-def stops_request(check: Check, result: InspectResult) -> bool:
-    """True when this result blocks the whole request.
+@dataclass(frozen=True)
+class Outcome:
+    """What one firewall answer means for the LiteLLM request. All None and empty: go on unchanged."""
 
-    A TOOL_DEFINITIONS result that withholds only some tools does not: those
-    tools are taken out and the request goes on. It blocks when every tool is
-    withheld, or when it stops without naming which tools. An enforced DURESS
-    on a tool call blocks it too, so the tool doesn't run; so does one on a tool result,
-    so the result is withheld.
+    #: The firewall stopped this step (a tool definitions check: it withheld tools).
+    stopped: bool = False
+    #: Stop the whole request with this reason.
+    blocked_reason: str | None = None
+    #: Send this instead of the checked text: the masked text, or what stands in for a stopped tool result.
+    new_text: str | None = None
+    #: Take these tools out of the request.
+    withheld: frozenset[str] = frozenset()
+
+
+def outcome_of(check: Check, result: InspectResult) -> Outcome:
+    """The firewall's decision as one of the things LiteLLM can do.
+
+    The service can't wait for a person to verify or for an approval, so it never says it can: those follow the
+    decision as any other stop. LiteLLM can't go on with an empty list of tools or put a text in place of a tool
+    call, so those block the request.
     """
-    if _duress_at_tool_call(check, result):
-        return True
-    if check.phase != "TOOL_DEFINITIONS":
-        return result.stops
-    withheld = withheld_tools(check, result)
-    if not withheld:
-        return result.stops
-    names = {d["name"] for d in check.fields.get("tools") or []}
-    return names <= withheld
-
-
-def _redacted_text(result: InspectResult) -> str | None:
-    """The firewall's masked text, unless the policy only monitors (then nothing is changed)."""
-    if result.enforced is False:
-        return None
-    return result.redacted_text
-
-
-def rewrites_text(result: InspectResult) -> bool:
-    """True when the firewall masked the checked text (and the policy enforces, so it is replaced)."""
-    return _redacted_text(result) is not None
+    d = decide(result, phase=check.phase)
+    if check.phase == "TOOL_DEFINITIONS":
+        withheld = withheld_tools(check, result)
+        everything = {t["name"] for t in check.fields.get("tools") or []} <= withheld
+        reason = d.reply or result.reply_or(DEFAULT_SAFE_REPLY) if everything or d.stop_turn else None
+        return Outcome(bool(withheld) or not d.proceed, reason, withheld=frozenset(withheld))
+    if d.proceed:
+        masked = None if result.enforced is False else result.redacted_text
+        # Masked, but nowhere to put it: sending the request on would send the unmasked text.
+        reason = UNPLACED_REASON if masked is not None and not check.text_indexes else None
+        return Outcome(blocked_reason=reason, new_text=masked)
+    if check.phase == "TOOL_RESULT" and check.text_indexes and d.tool_result and not d.stop_turn:
+        return Outcome(True, new_text=d.tool_result)
+    return Outcome(True, d.reply or d.tool_result or DEFAULT_SAFE_REPLY)
 
 
 def check_cache_key(check: Check, session_id: str, fields: Mapping[str, Any]) -> str | None:
@@ -461,59 +462,40 @@ def check_cache_key(check: Check, session_id: str, fields: Mapping[str, Any]) ->
 def may_remember(check: Check, result: InspectResult) -> bool:
     """True when this result can be remembered, so the same check is skipped later in the conversation.
 
-    A user message only on an enforced plain ALLOW: nothing masked, no FLAG and no DURESS. A block,
-    challenge, masked text or monitor-mode result is checked again on every request. A tool set or
-    tool result when nothing stops, signals duress, is withheld or is masked.
+    A user message only on an enforced plain ALLOW: nothing masked and no FLAG. A tool set or tool result when
+    nothing is stopped, withheld or masked. Everything else is checked again on every request.
     """
-    if check.phase == "USER_INPUT":
-        return result.enforced is not False and result.action == "ALLOW" and result.redacted_text is None
-    return not result.stops and not result.duress and not withheld_tools(check, result) and not rewrites_text(result)
+    if outcome_of(check, result) != Outcome():
+        return False
+    return check.phase != "USER_INPUT" or (result.enforced is not False and result.action == "ALLOW")
 
 
 def combine(body: Mapping[str, Any], results: list[tuple[Check, InspectResult]]) -> GuardrailResponse:
-    """One guardrail answer from all the checks.
-
-    Anything that stops (BLOCK, CHALLENGE, REQUIRE_APPROVAL) gives ``BLOCKED``,
-    with the policy's ``safeReply`` as the reason when it sets one. A
-    ``redactedText`` from the firewall gives ``GUARDRAIL_INTERVENED`` with the
-    rewritten ``texts``. Tools the firewall withholds are taken out of the
-    request (``GUARDRAIL_INTERVENED`` with the remaining ``tools``); when every
-    tool is withheld, the request is ``BLOCKED``. In monitor mode (``enforced``
-    false) nothing is blocked, rewritten or withheld. An enforced DURESS on a
-    tool call or tool result gives ``BLOCKED`` with only "That isn't available right now." as
-    the reason. If the firewall masked a text that can't be found in
-    ``texts`` to be replaced, the answer is ``BLOCKED`` too: the unmasked text
-    must not go on. Everything else (ALLOW, FLAG, DURESS at other points,
-    monitor mode) gives ``NONE``: a duress signal is never revealed.
-    """
-    for check, result in results:
-        if stops_request(check, result):
-            return GuardrailResponse("BLOCKED", blocked_reason=_reason(check, result))
-    withheld: set[str] = set()
-    for check, result in results:
-        withheld |= withheld_tools(check, result)
-    tools = None
-    if withheld:
-        tools = [t for t in body.get("tools") or [] if _tool_name(t) not in withheld]
+    """One guardrail answer from all the checks: the first that blocks wins, then withheld tools and changed texts."""
+    outcomes = [(check, outcome_of(check, result)) for check, result in results]
+    for _, outcome in outcomes:
+        if outcome.blocked_reason is not None:
+            return GuardrailResponse("BLOCKED", blocked_reason=outcome.blocked_reason)
+    withheld = {name for _, outcome in outcomes for name in outcome.withheld}
+    tools = [t for t in body.get("tools") or [] if _tool_name(t) not in withheld] if withheld else None
     texts = [str(t) for t in body.get("texts") or []]
-    changed = False
     rewritten: set[int] = set()
-    for check, result in results:
-        redacted = _redacted_text(result)
-        if redacted is None:
+    for check, outcome in outcomes:
+        if outcome.new_text is None:
             continue
-        if not check.text_indexes:
-            # Masked, but nowhere to put it: sending the request on would send the unmasked text.
-            return GuardrailResponse("BLOCKED", blocked_reason=UNPLACED_REASON)
-        # An entry already rewritten (e.g. by a USER_INPUT check over every text) is left as it is.
         if rewritten & set(check.text_indexes):
+            if outcome.stopped:
+                # The entry already holds the masked text of every message, this result included.
+                return GuardrailResponse("BLOCKED", blocked_reason=UNPLACED_REASON)
             continue
         first, rest = check.text_indexes[0], check.text_indexes[1:]
-        texts[first] = redacted
+        texts[first] = outcome.new_text
         for i in rest:
             texts[i] = ""
         rewritten.update(check.text_indexes)
-        changed = True
-    if changed or tools is not None:
-        return GuardrailResponse("GUARDRAIL_INTERVENED", texts=texts if changed else None, tools=tools)
+    # The same text elsewhere in the request: it can't be told which entry is the stopped result.
+    if any(o.stopped and o.new_text is not None and c.fields["text"] in texts for c, o in outcomes):
+        return GuardrailResponse("BLOCKED", blocked_reason=UNPLACED_REASON)
+    if rewritten or tools is not None:
+        return GuardrailResponse("GUARDRAIL_INTERVENED", texts=texts if rewritten else None, tools=tools)
     return GuardrailResponse("NONE")

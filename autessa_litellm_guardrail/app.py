@@ -16,30 +16,28 @@ from typing import Any
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from pydantic import ValidationError as UnreadableAnswer
-
-from autessa.core import (
-    AuthError,
-    AutessaConnectionError,
-    AutessaError,
-    AutessaTimeoutError,
-    BudgetError,
-    PermissionDeniedError,
-    RateLimitError,
-    ServerError,
+from autessa.core import AuthError, AutessaError, BudgetError, PermissionDeniedError
+from autessa.firewall import (
+    AsyncFirewall,
+    InspectResult,
+    check_conversation_id,
+    fail_mode_applies,
+    is_signed_session_id,
 )
-from autessa.firewall import AsyncFirewall, InspectResult
 
 from . import __version__
 from .mapping import (
+    SESSION_HEADER,
+    GuardrailResponse,
     Settings,
     check_cache_key,
     combine,
     common_fields,
     may_remember,
+    new_session_id,
+    outcome_of,
     plan_checks,
-    session_id_of,
-    stops_request,
+    session_header,
 )
 
 __all__ = ["create_app", "settings_from_env", "GUARDRAIL_PATH"]
@@ -64,6 +62,21 @@ def _flag(name: str, default: bool) -> bool:
     raise ValueError(f"{name} must be true or false. Got {value[:64]!r}.")
 
 
+def _names(name: str) -> frozenset[str]:
+    """A comma-separated list of names."""
+    return frozenset(n.strip() for n in os.environ.get(name, "").split(",") if n.strip())
+
+
+def _tool_types() -> dict[str, str]:
+    types: dict[str, str] = {}
+    for entry in sorted(_names("AUTESSA_TOOL_TYPES")):
+        tool, _, kind = (part.strip() for part in entry.partition("="))
+        if not tool or not kind:
+            raise ValueError(f"AUTESSA_TOOL_TYPES must be tool=TYPE pairs, separated by commas. Got {entry[:64]!r}.")
+        types[tool] = kind
+    return types
+
+
 def settings_from_env() -> Settings:
     """Settings from environment variables (see the README).
 
@@ -74,15 +87,16 @@ def settings_from_env() -> Settings:
     return Settings(
         policy_name=os.environ.get("AUTESSA_POLICY_NAME") or None,
         profile=os.environ.get("AUTESSA_PROFILE") or None,
-        allowed_policies=frozenset(
-            name.strip() for name in os.environ.get("AUTESSA_ALLOWED_POLICIES", "").split(",") if name.strip()
-        ),
+        allowed_policies=_names("AUTESSA_ALLOWED_POLICIES"),
         input_scope=scope,
         check_tools=_flag("AUTESSA_CHECK_TOOLS", True),
         check_tool_calls=_flag("AUTESSA_CHECK_TOOL_CALLS", True),
         check_tool_results=_flag("AUTESSA_CHECK_TOOL_RESULTS", True),
         fail_open=_flag("AUTESSA_FAIL_OPEN", False),
         tool_server=os.environ.get("AUTESSA_TOOL_SERVER", "litellm"),
+        gated_tools=_names("AUTESSA_GATED_TOOLS"),
+        sensitive_tools=_names("AUTESSA_SENSITIVE_TOOLS"),
+        tool_types=_tool_types(),
     )
 
 
@@ -128,33 +142,14 @@ class CheckCache:
             self._expires.popitem(last=False)
 
 
-def unreachable_problem(err: Exception) -> str | None:
-    """What went wrong when Autessa couldn't be reached or gave an answer that can't be read, else None.
-
-    Only these can be skipped with ``AUTESSA_FAIL_OPEN``: a network error or timeout, a server error
-    (5xx), a request timeout (408), too many requests (429) once the client's retries ran out, or an
-    answer that isn't a verdict. Everything else means Autessa answered and refused the check (a wrong
-    key, no access, no credit, a bad request), and :func:`refused_message` says why.
-    """
-    if isinstance(err, (AutessaConnectionError, AutessaTimeoutError, ServerError)) or (
-        isinstance(err, AutessaError) and err.status >= 500
-    ):
-        return f"The Autessa firewall could not be reached: {err}"
-    if isinstance(err, AutessaError) and err.status == 408:
-        return f"The Autessa firewall did not answer in time: {err}"
-    if isinstance(err, RateLimitError) or (isinstance(err, AutessaError) and err.status == 429):
-        return f"The Autessa firewall is getting too many requests and did not check this one: {err}"
-    if isinstance(err, UnreadableAnswer):
-        first = err.errors()[0] if err.errors() else {}
-        where = ".".join(str(part) for part in first.get("loc") or ())
-        detail = f"{where}: {first.get('msg')}" if where else str(first.get("msg") or "not a verdict")
-        return f"The Autessa firewall gave an answer that could not be read ({detail})."
-    return None
-
-
 def refused_message(err: Exception) -> str:
-    """The error for a check Autessa refused, saying what to fix."""
-    if isinstance(err, (AuthError, PermissionDeniedError)):
+    """The error for a check ``AUTESSA_FAIL_OPEN`` can't skip, saying what to fix."""
+    code = err.code if isinstance(err, AutessaError) else ""
+    if code == "BAD_RESPONSE":
+        what = "The Autessa firewall gave an answer that could not be read"
+    elif code.startswith("SESSION_") and code != "SESSION_START_NOT_ALLOWED":
+        what = "The Autessa firewall did not accept the session"
+    elif isinstance(err, (AuthError, PermissionDeniedError)):
         what = "The Autessa firewall did not accept the key in AUTESSA_API_KEY"
     elif isinstance(err, BudgetError):
         what = "The Autessa account is out of credit"
@@ -163,6 +158,22 @@ def refused_message(err: Exception) -> str:
     else:
         what = "The Autessa firewall check could not be sent"
     return f"{what}, so the request was stopped (AUTESSA_FAIL_OPEN covers only an unreachable Autessa): {err}"
+
+
+def _header_is_wrong(err: Exception, session_id: str) -> bool:
+    """True when Autessa refused the caller's own session header: another person's conversation, or a bad signed id."""
+    if not isinstance(err, AutessaError):
+        return False
+    return err.code == "SESSION_SUBJECT_MISMATCH" or (
+        is_signed_session_id(session_id) and err.code.startswith("SESSION_") and err.status in (400, 403)
+    )
+
+
+def _header_refused(err: Exception) -> JSONResponse:
+    """BLOCKED, not an error status: LiteLLM's ``fail_on_error: false`` lets a request through on an error."""
+    reason = f"The {SESSION_HEADER} header can't be used: {err}"
+    logger.error("Request stopped. %s", reason)
+    return JSONResponse(GuardrailResponse("BLOCKED", blocked_reason=reason).to_dict())
 
 
 def _bearer(authorization: str | None) -> str | None:
@@ -254,30 +265,42 @@ def create_app(
         if not isinstance(body, dict):
             raise HTTPException(status_code=400, detail="The body must be a JSON object.")
         fw = _firewall()
-        session_id = session_id_of(body)
+        header = session_header(body)
+        if header is None:
+            session_id = new_session_id()
+            logger.warning(
+                "No %s header, so this request is checked as a conversation of its own: nothing carries over to or "
+                "from other requests. Send the header with your conversation id.",
+                SESSION_HEADER,
+            )
+        else:
+            session_id = header
+            try:
+                check_conversation_id(session_id)
+            except AutessaError as err:
+                return _header_refused(err)
         fields = common_fields(body, cfg)
         shared = {k: v for k, v in fields.items() if v is not None}
         cache: CheckCache = state["checks"]
-        # Without LiteLLM's trace id there is no conversation to remember checks in: everything is checked.
-        remember = bool(body.get("litellm_trace_id"))
         results: list[tuple[Any, InspectResult]] = []
         for check in plan_checks(body, cfg):
             # Every later model request in the conversation sends the same history (and tools) again.
-            cache_key = check_cache_key(check, session_id, fields) if remember else None
+            cache_key = check_cache_key(check, session_id, fields) if header is not None else None
             # The newest user message is always checked, even when the same text passed before.
             if cache_key is not None and not check.newest and cache.seen(cache_key):
                 continue
             try:
                 result = await fw.inspect(session_id, check.phase, **shared, **check.fields)
-            except (AutessaError, ValueError) as err:
-                problem = unreachable_problem(err)
-                if problem is None:
-                    # Autessa answered and refused the check (a wrong key, no credit, a bad request): never
-                    # skipped, whatever AUTESSA_FAIL_OPEN says. A 500 is not one of the codes LiteLLM's
+            except (AutessaError, ValueError, TimeoutError) as err:
+                if _header_is_wrong(err, session_id):
+                    return _header_refused(err)
+                if not fail_mode_applies(err):
+                    # Never skipped, whatever AUTESSA_FAIL_OPEN says. A 500 is not one of the codes LiteLLM's
                     # unreachable_fallback covers, so LiteLLM stops the request (unless fail_on_error is false).
                     message = refused_message(err)
                     logger.error("Autessa firewall check failed (%s): %s", check.phase, message)
                     return JSONResponse(status_code=500, content={"detail": message})
+                problem = f"The Autessa firewall could not be reached: {err}"
                 if cfg.fail_open:
                     logger.error(
                         "Autessa firewall check skipped (%s), because AUTESSA_FAIL_OPEN is on: %s", check.phase, problem
@@ -286,14 +309,20 @@ def create_app(
                 logger.error("Autessa firewall check failed (%s): %s", check.phase, problem)
                 # A 502 lets LiteLLM's unreachable_fallback and fail_on_error decide (both fail closed by default).
                 return JSONResponse(status_code=502, content={"detail": problem})
-            if result.duress:
-                logger.warning("Duress signal in session %s (event %s).", session_id, result.event_id)
-            # Only what passed is skipped next time (see may_remember); anything stopped or masked, and a
-            # failed check, is checked again on every request.
+            outcome = outcome_of(check, result)
+            if outcome.stopped:
+                logger.info(
+                    "Autessa firewall stopped %s %s: %s (event %s).",
+                    check.phase,
+                    check.fields.get("tool_name") or "",
+                    ", ".join(result.reasons or []) or result.action,
+                    result.event_id,
+                )
+            # Only what passed is skipped next time (see may_remember). A check that failed never gets here.
             if cache_key is not None and may_remember(check, result):
                 cache.add(cache_key)
             results.append((check, result))
-            if stops_request(check, result):
+            if outcome.blocked_reason is not None:
                 break
         return JSONResponse(combine(body, results).to_dict())
 

@@ -9,7 +9,10 @@ Install: pip install autessa-litellm-guardrail, or build the Docker image in thi
 - Docs: https://docs.autessa.com
 - Docs for LLMs: https://docs.autessa.com/llms.txt
 - Get an API key: https://builder.autessa.com/get-api-key
-- Key: the AUTESSA_API_KEY environment variable
+- Key: the AUTESSA_API_KEY environment variable (with the AAF_SESSION_START permission, or set AUTESSA_SESSION_SECRET)
+- Conversation id: send it to LiteLLM in the x-litellm-session-id header, one per conversation, from your server. At least 8 bytes, no placeholder
+- The end user: LiteLLM's end-user id (the `user` field), the same on every request of the conversation
+- A blocked request fails with the policy's safe reply. A stopped tool result is replaced with a notice for the model
 
 ## Related
 - All Autessa open source: https://autessa-inc.github.io/ (llms.txt: https://autessa-inc.github.io/llms.txt)

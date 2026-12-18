@@ -3,7 +3,7 @@
 """The removed inspect option ``overrides`` isn't offered anywhere the guardrail exposes.
 
 ``overrides`` let one inspect call replace the company's policy. The server, the spec and the Python SDK
-dropped it; this checks the pinned SDK no longer takes it and the service never sends it.
+dropped it; this checks the SDK does not take it and the service never sends it.
 """
 
 from __future__ import annotations

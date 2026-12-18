@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "autessa-litellm-guardrail"
-version = "0.1.0"
+version = "0.2.0"
 description = "Use the Autessa AI Application Firewall as a LiteLLM guardrail (Generic Guardrail API)."
 readme = "README.md"
 license = "Apache-2.0"
@@ -22,8 +22,7 @@ classifiers = [
 dependencies = [
   "fastapi>=0.110,<1",
   "uvicorn>=0.27,<1",
-  "autessa-firewall>=0.1.0,<0.2",
-  "pydantic>=2.6,<3",
+  "autessa-firewall>=0.2.0,<0.3",
 ]
 
 [project.scripts]
@@ -35,10 +34,9 @@ Homepage = "https://docs.autessa.com"
 [tool.hatch.build.targets.wheel]
 packages = ["autessa_litellm_guardrail"]
 
-[tool.uv.sources]
-# Until the Autessa packages are on PyPI, take them from GitHub.
-autessa-core = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "ee1d934b1b671804c17448053ea91095f0481833", subdirectory = "packages/autessa-core" }
-autessa-firewall = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "ee1d934b1b671804c17448053ea91095f0481833", subdirectory = "packages/autessa-firewall" }
+[tool.hatch.build.targets.sdist]
+# The shared firewall cases are private.
+exclude = ["tests/scenarios", "tests/test_scenarios.py"]
 
 [dependency-groups]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.24", "httpx>=0.27", "pyyaml>=6"]

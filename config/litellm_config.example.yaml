@@ -4,6 +4,8 @@
 # the end client's request override that field. To let a guardrail pick one of several policies, list them
 # in the service's AUTESSA_ALLOWED_POLICIES (see the README).
 # The LiteLLM policy at the end holds every reply, streamed or not, until the guardrail has checked it: keep it.
+# Send your conversation id with every request to LiteLLM, in the x-litellm-session-id header (one per conversation,
+# made on your server). Without it, each request is checked as a conversation of its own.
 # Run the guardrail service first (see the README), then:
 #   export LITELLM_MASTER_KEY="sk-$(openssl rand -hex 32)"   # LiteLLM v1.110+ refuses to start without one
 #   litellm --config config/litellm_config.example.yaml

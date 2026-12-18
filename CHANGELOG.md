@@ -2,7 +2,19 @@
 
 All notable changes are listed here. This project uses semantic versioning.
 
-## 0.1.0 (unreleased)
+## 0.2.0 (2026-12-16)
+
+- **The conversation id comes from the `x-litellm-session-id` request header**, and only from there. `litellm_trace_id` and `litellm_call_id` are not used: anyone can set the trace id in the request body, and LiteLLM makes one up when it is missing. Without the header, each check request is a conversation of its own and a warning is logged each time. An id the firewall refuses (a placeholder, under 8 or over 1,024 bytes, or another person's conversation) is `BLOCKED` with the problem named.
+- The conversation id is turned into a signed session id. The Autessa key needs the `AAF_SESSION_START` permission, or set `AUTESSA_SESSION_SECRET` to sign on the service.
+- The service follows the server's instructions at every point. An action it doesn't know stops the step, with `AUTESSA_FAIL_OPEN=true` too.
+- **A stopped tool result is replaced** with a short notice for the model (`GUARDRAIL_INTERVENED`) and the request goes on. It is `BLOCKED` only when the result can't be replaced safely, or the server says to end the turn.
+- `blocked_reason` is the decision's own text: the policy's safe reply, or "This can't be done." for a tool call. It carries no reason codes, verification question or approval notice. Reason codes are in the service's log.
+- Removed: the `DURESS` action, its reply and its log line. For alerts, poll the firewall's events from a separate job.
+- `AUTESSA_FAIL_OPEN` never skips an answer that can't be read or a refused session: both answer 500.
+- New: `AUTESSA_GATED_TOOLS`, `AUTESSA_SENSITIVE_TOOLS` and `AUTESSA_TOOL_TYPES`. `AUTESSA_TOOL_SERVER` is also sent with tool calls and results.
+- Needs `autessa-firewall` 0.2.
+
+## 0.1.0 (2026-12-17)
 
 Initial release.
 

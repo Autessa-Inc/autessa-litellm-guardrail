@@ -1,0 +1,3 @@
+# The shared firewall cases are private: they never leave this repo.
+tests/scenarios export-ignore
+tests/test_scenarios.py export-ignore
